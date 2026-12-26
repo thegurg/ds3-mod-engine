@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Runs the Windows ds3cheats.exe inside the PortProton (DEFAULT) Wine prefix so it
+# can see the DarkSoulsIII.exe process.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+
+PREFIX="${DS3DROP_PREFIX:-$HOME/PortProton/data/prefixes/DEFAULT}"
+WINE="${DS3DROP_WINE:-$HOME/PortProton/data/dist/PROTON_LG_10-28/bin/wine64}"
+
+if [[ ! -x "$WINE" ]]; then
+    echo "Wine binary not found: $WINE (set DS3DROP_WINE)" >&2
+    exit 1
+fi
+if [[ ! -d "$PREFIX" ]]; then
+    echo "Wine prefix not found: $PREFIX (set DS3DROP_PREFIX)" >&2
+    exit 1
+fi
+
+export WINEPREFIX="$PREFIX"
+export WINEDEBUG="${WINEDEBUG:--all}"
+
+exec "$WINE" "$HERE/dist/ds3cheats.exe" "$@"

@@ -415,3 +415,326 @@ Ds3Status ds3_drop(Ds3Session *s, uint32_t item_id, uint32_t quantity)
     CloseHandle(thread);
     return result;
 }
+
+/* ---- Generic memory access / remote calls ---- */
+
+#define RVA_WCM 0x04768E78u
+#define RVA_SPAWN_FN 0x00A07E60u
+#define RVA_ATTACK_CONVERT 0x005CC4D0u
+
+static const uint8_t SIG_SPAWN_FN[] = {
+    0x48, 0x83, 0xEC, 0x28, 0xFF, 0xCA, 0x74, 0x7E,
+    0xFF, 0xCA, 0x74, 0x3F, 0xFF, 0xCA, 0x75, 0x7F,
+};
+static const uint8_t SIG_ATTACK_CONVERT[] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x49, 0x8B, 0xD8, 0x48, 0x8B, 0xF9,
+};
+
+int ds3_read(Ds3Session *s, uintptr_t addr, void *buf, size_t size)
+{
+    return s->attached && read_mem(s, addr, buf, size);
+}
+
+int ds3_write(Ds3Session *s, uintptr_t addr, const void *buf, size_t size)
+{
+    SIZE_T done = 0;
+    if (!s->attached)
+        return 0;
+    if (!WriteProcessMemory(s->process, (LPVOID)addr, buf, size, &done)) {
+        s->last_error = GetLastError();
+        return 0;
+    }
+    return done == size;
+}
+
+uintptr_t ds3_qword(Ds3Session *s, uintptr_t addr)
+{
+    uintptr_t v = 0;
+    ds3_read(s, addr, &v, sizeof(v));
+    return v;
+}
+
+uint32_t ds3_dword(Ds3Session *s, uintptr_t addr)
+{
+    uint32_t v = 0;
+    ds3_read(s, addr, &v, sizeof(v));
+    return v;
+}
+
+int ds3_write_dword(Ds3Session *s, uintptr_t addr, uint32_t v)
+{
+    return ds3_write(s, addr, &v, sizeof(v));
+}
+
+/* Remote page: fn/args at +0x00, stub code at +0x100.
+ * Stub (Win64): mov r10,rcx; sub rsp,0x28; load fn+args; call rax;
+ *               add rsp,0x28; xor eax,eax; ret                  */
+Ds3Status ds3_remote_call(Ds3Session *s, uintptr_t fn, uint64_t a1,
+                          uint64_t a2, uint64_t a3, uint64_t a4)
+{
+    if (!s->attached)
+        return DS3_ERR_NOT_ATTACHED;
+
+    uint8_t page[0x400];
+    memset(page, 0, sizeof(page));
+    memcpy(page + 0x00, &fn, 8);
+    memcpy(page + 0x08, &a1, 8);
+    memcpy(page + 0x10, &a2, 8);
+    memcpy(page + 0x18, &a3, 8);
+    memcpy(page + 0x20, &a4, 8);
+
+    static const uint8_t stub[] = {
+        0x4C, 0x8B, 0xD1,                    /* mov r10, rcx          */
+        0x48, 0x83, 0xEC, 0x28,              /* sub rsp, 0x28         */
+        0x49, 0x8B, 0x02,                    /* mov rax, [r10]        */
+        0x49, 0x8B, 0x4A, 0x08,              /* mov rcx, [r10+8]      */
+        0x49, 0x8B, 0x52, 0x10,              /* mov rdx, [r10+0x10]   */
+        0x4D, 0x8B, 0x42, 0x18,              /* mov r8,  [r10+0x18]   */
+        0x4D, 0x8B, 0x4A, 0x20,              /* mov r9,  [r10+0x20]   */
+        0xFF, 0xD0,                          /* call rax              */
+        0x48, 0x83, 0xC4, 0x28,              /* add rsp, 0x28         */
+        0x31, 0xC0, 0xC3,                    /* xor eax,eax; ret      */
+    };
+    memcpy(page + 0x100, stub, sizeof(stub));
+
+    void *remote = VirtualAllocEx(s->process, NULL, sizeof(page),
+                                  MEM_COMMIT | MEM_RESERVE,
+                                  PAGE_EXECUTE_READWRITE);
+    if (!remote) {
+        s->last_error = GetLastError();
+        return DS3_ERR_REMOTE_ALLOC;
+    }
+    SIZE_T done = 0;
+    if (!WriteProcessMemory(s->process, remote, page, sizeof(page), &done) ||
+        done != sizeof(page)) {
+        s->last_error = GetLastError();
+        VirtualFreeEx(s->process, remote, 0, MEM_RELEASE);
+        return DS3_ERR_REMOTE_WRITE;
+    }
+    HANDLE th = CreateRemoteThread(s->process, NULL, 0,
+                                   (LPTHREAD_START_ROUTINE)(void *)((uint8_t *)remote + 0x100),
+                                   remote, 0, NULL);
+    if (!th) {
+        s->last_error = GetLastError();
+        VirtualFreeEx(s->process, remote, 0, MEM_RELEASE);
+        return DS3_ERR_REMOTE_THREAD;
+    }
+    Ds3Status result = DS3_OK;
+    DWORD wait = WaitForSingleObject(th, 10000);
+    if (wait == WAIT_OBJECT_0) {
+        VirtualFreeEx(s->process, remote, 0, MEM_RELEASE);
+    } else if (wait == WAIT_TIMEOUT) {
+        s->last_error = ERROR_TIMEOUT;
+        result = DS3_ERR_TIMEOUT; /* leak page: thread may still run */
+    } else {
+        s->last_error = GetLastError();
+        VirtualFreeEx(s->process, remote, 0, MEM_RELEASE);
+        result = DS3_ERR_REMOTE_THREAD;
+    }
+    CloseHandle(th);
+    return result;
+}
+
+Ds3Status ds3_attach_cheats(Ds3Session *s)
+{
+    Ds3Status st = ds3_attach(s);
+    if (st != DS3_OK)
+        return st;
+    uint8_t sig[16];
+    if (!read_mem(s, s->base + RVA_SPAWN_FN, sig, sizeof(SIG_SPAWN_FN)) ||
+        memcmp(sig, SIG_SPAWN_FN, sizeof(SIG_SPAWN_FN)) != 0)
+        return DS3_ERR_WRONG_BUILD;
+    if (!read_mem(s, s->base + RVA_ATTACK_CONVERT, sig,
+                  sizeof(SIG_ATTACK_CONVERT)) ||
+        memcmp(sig, SIG_ATTACK_CONVERT, sizeof(SIG_ATTACK_CONVERT)) != 0)
+        return DS3_ERR_WRONG_BUILD;
+    return DS3_OK;
+}
+
+/* ---- Character helpers ---- */
+
+static uintptr_t world_chr_man(Ds3Session *s)
+{
+    return ds3_qword(s, s->base + RVA_WCM);
+}
+
+int ds3_player(Ds3Session *s, uintptr_t *chr, uintptr_t *r, uintptr_t *stats)
+{
+    uintptr_t wcm = world_chr_man(s);
+    uintptr_t p = wcm ? ds3_qword(s, wcm + 0x80) : 0;
+    uintptr_t rr = p ? ds3_qword(s, p + 0x1F90) : 0;
+    uintptr_t st = rr ? ds3_qword(s, rr + 0x18) : 0;
+    if (chr)
+        *chr = p;
+    if (r)
+        *r = rr;
+    if (stats)
+        *stats = st;
+    return p && rr;
+}
+
+uintptr_t ds3_spawned(Ds3Session *s)
+{
+    uintptr_t wcm = world_chr_man(s);
+    if (!wcm)
+        return 0;
+    uintptr_t begin = ds3_qword(s, wcm + 0x2FF8);
+    uintptr_t end = ds3_qword(s, wcm + 0x3000);
+    if (!plausible_ptr(begin) || !plausible_ptr(end) || end <= begin)
+        return 0;
+    return ds3_qword(s, end - 8);
+}
+
+static uintptr_t chr_pos_obj(Ds3Session *s, uintptr_t chr)
+{
+    uintptr_t r = chr ? ds3_qword(s, chr + 0x1F90) : 0;
+    return r ? ds3_qword(s, r + 0x68) : 0;
+}
+
+int ds3_chr_pos(Ds3Session *s, uintptr_t chr, float out[3])
+{
+    uintptr_t o = chr_pos_obj(s, chr);
+    return o && ds3_read(s, o + 0x80, out, 3 * sizeof(float));
+}
+
+int ds3_set_chr_pos(Ds3Session *s, uintptr_t chr, const float in[3])
+{
+    uintptr_t o = chr_pos_obj(s, chr);
+    return o && ds3_write(s, o + 0x80, in, 3 * sizeof(float));
+}
+
+Ds3Status ds3_spawn(Ds3Session *s, uint32_t chr_id, uint32_t think_id,
+                    uint32_t npc_id, float dist, float height, float angle,
+                    uintptr_t *out_chr)
+{
+    if (!s->attached)
+        return DS3_ERR_NOT_ATTACHED;
+    uintptr_t wcm = world_chr_man(s);
+    uintptr_t sp = wcm ? ds3_qword(s, wcm + 0x3018) : 0;
+    if (!plausible_ptr(sp))
+        return DS3_ERR_NOT_READY;
+
+    uintptr_t begin0 = ds3_qword(s, wcm + 0x2FF8);
+    uintptr_t end0 = ds3_qword(s, wcm + 0x3000);
+    long long before = (plausible_ptr(begin0) && plausible_ptr(end0) &&
+                        end0 > begin0)
+                           ? (long long)((end0 - begin0) / 8)
+                           : 0;
+
+    ds3_write_dword(s, sp + 0x124, think_id);
+    ds3_write_dword(s, sp + 0x128, npc_id);
+    ds3_write_dword(s, sp + 0x1B0, chr_id);
+    ds3_write(s, sp + 0x1B4, &dist, sizeof(dist));
+    ds3_write(s, sp + 0x1B8, &height, sizeof(height));
+    ds3_write(s, sp + 0x1B4 + 8, &angle, sizeof(angle));
+
+    Ds3Status st = ds3_remote_call(s, s->base + RVA_SPAWN_FN, sp, 1, 0, 0);
+    if (st != DS3_OK)
+        return st;
+
+    for (int i = 0; i < 30; i++) {
+        Sleep(100);
+        uintptr_t begin = ds3_qword(s, wcm + 0x2FF8);
+        uintptr_t end = ds3_qword(s, wcm + 0x3000);
+        if (plausible_ptr(begin) && plausible_ptr(end) && end > begin &&
+            (long long)((end - begin) / 8) > before) {
+            if (out_chr)
+                *out_chr = ds3_qword(s, end - 8);
+            return DS3_OK;
+        }
+    }
+    return DS3_ERR_TIMEOUT;
+}
+
+Ds3Status ds3_despawn(Ds3Session *s)
+{
+    if (!s->attached)
+        return DS3_ERR_NOT_ATTACHED;
+    uintptr_t wcm = world_chr_man(s);
+    uintptr_t sp = wcm ? ds3_qword(s, wcm + 0x3018) : 0;
+    if (!plausible_ptr(sp))
+        return DS3_ERR_NOT_READY;
+    return ds3_remote_call(s, s->base + RVA_SPAWN_FN, sp, 2, 0, 0);
+}
+
+Ds3Status ds3_force_attack(Ds3Session *s, uintptr_t chr, uint32_t attack_id,
+                           int hold_ms)
+{
+    if (!s->attached)
+        return DS3_ERR_NOT_ATTACHED;
+    if (!plausible_ptr(chr))
+        return DS3_ERR_NOT_READY;
+    uintptr_t ctrl = ds3_qword(s, chr + 0x50);
+    uintptr_t manip = ds3_qword(s, chr + 0x58);
+    uintptr_t think = manip ? ds3_qword(s, manip + 0x320) : 0;
+    if (!plausible_ptr(ctrl) || !plausible_ptr(manip) ||
+        !plausible_ptr(think))
+        return DS3_ERR_NOT_READY;
+
+    uint32_t saved = ds3_dword(s, think + 0x7434);
+    ds3_write_dword(s, think + 0x7434, attack_id);
+
+    Ds3Status st = DS3_OK;
+    DWORD start = GetTickCount();
+    for (;;) {
+        st = ds3_remote_call(s, s->base + RVA_ATTACK_CONVERT, manip, 0,
+                             ctrl, 0);
+        if (st != DS3_OK)
+            break;
+        if (hold_ms <= 0 ||
+            (int)(GetTickCount() - start) >= hold_ms)
+            break;
+        Sleep(30);
+    }
+    ds3_write_dword(s, think + 0x7434, saved);
+    return st;
+}
+
+Ds3Status ds3_set_god(Ds3Session *s, int on)
+{
+    uintptr_t p = 0;
+    if (!ds3_player(s, &p, NULL, NULL) || !plausible_ptr(p))
+        return DS3_ERR_NOT_READY;
+    uint8_t b = 0;
+    if (!ds3_read(s, p + 0x1A09, &b, 1))
+        return DS3_ERR_NOT_READY;
+    b = on ? (uint8_t)(b | 0x80) : (uint8_t)(b & 0x7F);
+    return ds3_write(s, p + 0x1A09, &b, 1) ? DS3_OK : DS3_ERR_REMOTE_WRITE;
+}
+
+int ds3_get_god(Ds3Session *s)
+{
+    uintptr_t p = 0;
+    uint8_t b = 0;
+    if (!ds3_player(s, &p, NULL, NULL) || !plausible_ptr(p))
+        return 0;
+    if (!ds3_read(s, p + 0x1A09, &b, 1))
+        return 0;
+    return (b & 0x80) != 0;
+}
+
+Ds3Status ds3_heal_player(Ds3Session *s)
+{
+    uintptr_t stats = 0;
+    if (!ds3_player(s, NULL, NULL, &stats) || !plausible_ptr(stats))
+        return DS3_ERR_NOT_READY;
+    /* S+0xD8 HP (base +0xDC), +0xE4 FP (base +0xE8), +0xF0 SP (base +0xF4) */
+    ds3_write_dword(s, stats + 0xD8, ds3_dword(s, stats + 0xDC));
+    ds3_write_dword(s, stats + 0xE4, ds3_dword(s, stats + 0xE8));
+    ds3_write_dword(s, stats + 0xF0, ds3_dword(s, stats + 0xF4));
+    return DS3_OK;
+}
+
+Ds3Status ds3_kill_spawned(Ds3Session *s)
+{
+    uintptr_t chr = ds3_spawned(s);
+    if (!plausible_ptr(chr))
+        return DS3_ERR_NOT_READY;
+    uintptr_t r = ds3_qword(s, chr + 0x1F90);
+    uintptr_t stats = r ? ds3_qword(s, r + 0x18) : 0;
+    if (!plausible_ptr(stats))
+        return DS3_ERR_NOT_READY;
+    return ds3_write_dword(s, stats + 0xD8, 0) ? DS3_OK
+                                               : DS3_ERR_REMOTE_WRITE;
+}

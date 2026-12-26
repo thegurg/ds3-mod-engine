@@ -9,3 +9,9 @@ zig cc -target x86_64-windows-gnu -std=c11 -O2 -Wall -Wextra \
     src/main.c src/ds3.c src/items.c
 
 echo "built dist/ds3drop.exe"
+
+zig cc -target x86_64-windows-gnu -std=c11 -O2 -Wall -Wextra \
+    -o dist/ds3cheats.exe \
+    src/cheats/main.c src/ds3.c src/items.c
+
+echo "built dist/ds3cheats.exe"
