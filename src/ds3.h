@@ -18,19 +18,22 @@ typedef enum {
     DS3_ERR_TIMEOUT,
 } Ds3Status;
 
+typedef struct Ds3Build Ds3Build;
+
 typedef struct {
     DWORD pid;
     HANDLE process;
     uintptr_t base;
     int attached;
     DWORD last_error;
+    const Ds3Build *build; /* matched build table, set by ds3_attach */
 } Ds3Session;
 
 const char *ds3_status_str(Ds3Status status);
 DWORD ds3_last_error(const Ds3Session *s);
 
-/* Finds DarkSoulsIII.exe, opens it and verifies that it is the supported
- * build (v1.15.0 / 1.15.0.0, PE timestamp 0x598A43EF). */
+/* Finds DarkSoulsIII.exe, opens it and verifies that it is a supported
+ * build (v1.15.0.0 or v1.15.2; matched by PE timestamp + image size). */
 Ds3Status ds3_attach(Ds3Session *s);
 void ds3_detach(Ds3Session *s);
 

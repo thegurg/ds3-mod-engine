@@ -5,30 +5,79 @@
 
 #include "items.h"
 
-/* Addresses for Dark Souls III v1.15.0.0 (PE timestamp 0x598A43EF).
+/* Addresses for the supported builds (see the per-build tables below).
  * All values are image-relative (RVA); the module base is added at runtime.
  *
  * The drop flow mirrors the well-known "Item Drop" cheat table script:
  *   1. set_drop_data(&data) copies the 4-dword drop request into MenuMan+0x840
  *   2. drop_item(MapItemMan, 1, 0) asks the game to spawn that item as a pickup
  */
-#define RVA_MENU_SET_DROP_DATA 0x00762820u
-#define RVA_DROP_ITEM 0x007B8680u
-#define RVA_MENU_MAN_PTR 0x0474C2E8u
-#define RVA_MAP_ITEM_MAN_PTR 0x04752300u
+/* Per-build tables. The supported game builds are v1.15.0.0
+ * (PE timestamp 0x598A43EF) and v1.15.2 (PE timestamp 0x639C4DDD).
+ * All RVAs are image-relative; the module base is added at runtime. */
+struct Ds3Build {
+    uint32_t timestamp;
+    uint32_t size_of_image;
+    uint32_t rva_wcm;
+    uint32_t rva_menu_man_ptr;
+    uint32_t rva_map_item_man_ptr;
+    uint32_t rva_set_drop_data;
+    uint32_t rva_drop_item;
+    uint32_t rva_spawn_fn;
+    uint32_t rva_attack_convert;
+    const uint8_t *sig_set_drop_data;
+    size_t sig_set_drop_data_len;
+    const uint8_t *sig_drop_item;
+    size_t sig_drop_item_len;
+    const uint8_t *sig_spawn_fn;
+    size_t sig_spawn_fn_len;
+    const uint8_t *sig_attack_convert;
+    size_t sig_attack_convert_len;
+};
 
-#define EXPECTED_TIMESTAMP 0x598A43EFu
-#define EXPECTED_SIZE_OF_IMAGE 0x063DF000u
-
-static const uint8_t SIG_MENU_SET_DROP_DATA[] = {
+static const uint8_t SIG_SET_DROP_DATA_1150[] = {
     0x8B, 0x01, 0x48, 0x8B, 0x15, 0xBF, 0x9A, 0xFE, 0x03, 0x89, 0x82,
     0x40, 0x08, 0x00, 0x00, 0x8B, 0x41, 0x04,
 };
-
-static const uint8_t SIG_DROP_ITEM[] = {
+static const uint8_t SIG_SET_DROP_DATA_1152[] = {
+    0x8B, 0x01, 0x48, 0x8B, 0x15, 0x8F, 0xE0, 0xFF, 0x03, 0x89, 0x82,
+    0x40, 0x08, 0x00, 0x00, 0x8B, 0x41, 0x04,
+};
+static const uint8_t SIG_DROP_ITEM_COMMON[] = {
     0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89,
     0x7C, 0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x70, 0x41, 0x0F, 0xB6,
     0xF0, 0x8B, 0xEA, 0x4C, 0x8B, 0xF1,
+};
+static const uint8_t SIG_SPAWN_FN_COMMON[] = {
+    0x48, 0x83, 0xEC, 0x28, 0xFF, 0xCA, 0x74, 0x7E,
+    0xFF, 0xCA, 0x74, 0x3F, 0xFF, 0xCA, 0x75, 0x7F,
+};
+static const uint8_t SIG_ATTACK_CONVERT_COMMON[] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x49, 0x8B, 0xD8, 0x48, 0x8B, 0xF9,
+};
+
+static const Ds3Build BUILDS[] = {
+    { /* v1.15.0.0 */
+      0x598A43EFu, 0x063DF000u,
+      0x04768E78u /* wcm */, 0x0474C2E8u /* menu man */,
+      0x04752300u /* map item man */, 0x00762820u /* set drop data */,
+      0x007B8680u /* drop item */, 0x00A07E60u /* spawn fn */,
+      0x005CC4D0u /* attack convert */,
+      SIG_SET_DROP_DATA_1150, sizeof(SIG_SET_DROP_DATA_1150),
+      SIG_DROP_ITEM_COMMON, sizeof(SIG_DROP_ITEM_COMMON),
+      SIG_SPAWN_FN_COMMON, sizeof(SIG_SPAWN_FN_COMMON),
+      SIG_ATTACK_CONVERT_COMMON, sizeof(SIG_ATTACK_CONVERT_COMMON) },
+    { /* v1.15.2 */
+      0x639C4DDDu, 0x056C1000u,
+      0x0477FDB8u /* wcm */, 0x04763258u /* menu man */,
+      0x04769240u /* map item man */, 0x007651C0u /* set drop data */,
+      0x007C05D0u /* drop item */, 0x00A122F0u /* spawn fn */,
+      0x005CE840u /* attack convert */,
+      SIG_SET_DROP_DATA_1152, sizeof(SIG_SET_DROP_DATA_1152),
+      SIG_DROP_ITEM_COMMON, sizeof(SIG_DROP_ITEM_COMMON),
+      SIG_SPAWN_FN_COMMON, sizeof(SIG_SPAWN_FN_COMMON),
+      SIG_ATTACK_CONVERT_COMMON, sizeof(SIG_ATTACK_CONVERT_COMMON) },
 };
 
 const char *ds3_status_str(Ds3Status status)
@@ -43,7 +92,7 @@ const char *ds3_status_str(Ds3Status status)
     case DS3_ERR_NO_MODULE:
         return "could not locate the DarkSoulsIII.exe module in the target process";
     case DS3_ERR_WRONG_BUILD:
-        return "unsupported game build (expected Dark Souls III v1.15.0.0)";
+        return "unsupported game build (expected Dark Souls III v1.15.0.0 or v1.15.2)";
     case DS3_ERR_NOT_ATTACHED:
         return "not attached to the game";
     case DS3_ERR_NOT_READY:
@@ -160,19 +209,29 @@ static Ds3Status validate_build(Ds3Session *s)
 
     if (machine != 0x8664 || opt_magic != 0x20B)
         return DS3_ERR_WRONG_BUILD;
-    if (timestamp != EXPECTED_TIMESTAMP ||
-        size_of_image != EXPECTED_SIZE_OF_IMAGE)
+
+    const Ds3Build *build = NULL;
+    for (size_t i = 0; i < sizeof(BUILDS) / sizeof(BUILDS[0]); i++) {
+        if (BUILDS[i].timestamp == timestamp &&
+            BUILDS[i].size_of_image == size_of_image) {
+            build = &BUILDS[i];
+            break;
+        }
+    }
+    if (!build)
         return DS3_ERR_WRONG_BUILD;
+    s->build = build;
 
     uint8_t sig[64];
-    size_t n = sizeof(SIG_MENU_SET_DROP_DATA);
-    if (!read_mem(s, s->base + RVA_MENU_SET_DROP_DATA, sig, n) ||
-        memcmp(sig, SIG_MENU_SET_DROP_DATA, n) != 0)
+    if (!read_mem(s, s->base + build->rva_set_drop_data, sig,
+                  build->sig_set_drop_data_len) ||
+        memcmp(sig, build->sig_set_drop_data,
+               build->sig_set_drop_data_len) != 0)
         return DS3_ERR_WRONG_BUILD;
 
-    n = sizeof(SIG_DROP_ITEM);
-    if (!read_mem(s, s->base + RVA_DROP_ITEM, sig, n) ||
-        memcmp(sig, SIG_DROP_ITEM, n) != 0)
+    if (!read_mem(s, s->base + build->rva_drop_item, sig,
+                  build->sig_drop_item_len) ||
+        memcmp(sig, build->sig_drop_item, build->sig_drop_item_len) != 0)
         return DS3_ERR_WRONG_BUILD;
 
     return DS3_OK;
@@ -234,8 +293,10 @@ Ds3Status ds3_check_ready(Ds3Session *s, uintptr_t *map_item_man,
         return DS3_ERR_NOT_ATTACHED;
 
     uintptr_t map = 0, menu = 0;
-    if (!read_mem(s, s->base + RVA_MAP_ITEM_MAN_PTR, &map, sizeof(map)) ||
-        !read_mem(s, s->base + RVA_MENU_MAN_PTR, &menu, sizeof(menu)))
+    if (!read_mem(s, s->base + s->build->rva_map_item_man_ptr, &map,
+                  sizeof(map)) ||
+        !read_mem(s, s->base + s->build->rva_menu_man_ptr, &menu,
+                  sizeof(menu)))
         return DS3_ERR_NOT_READY;
     if (!plausible_ptr(map) || !plausible_ptr(menu))
         return DS3_ERR_NOT_READY;
@@ -363,8 +424,9 @@ Ds3Status ds3_drop(Ds3Session *s, uint32_t item_id, uint32_t quantity)
 
     size_t sc_len = 0;
     build_shellcode(page + 0x100, &sc_len,
-                    s->base + RVA_MENU_SET_DROP_DATA,
-                    s->base + RVA_MAP_ITEM_MAN_PTR, s->base + RVA_DROP_ITEM);
+                    s->base + s->build->rva_set_drop_data,
+                    s->base + s->build->rva_map_item_man_ptr,
+                    s->base + s->build->rva_drop_item);
 
     uint8_t *remote = (uint8_t *)VirtualAllocEx(
         s->process, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE,
@@ -418,18 +480,7 @@ Ds3Status ds3_drop(Ds3Session *s, uint32_t item_id, uint32_t quantity)
 
 /* ---- Generic memory access / remote calls ---- */
 
-#define RVA_WCM 0x04768E78u
-#define RVA_SPAWN_FN 0x00A07E60u
-#define RVA_ATTACK_CONVERT 0x005CC4D0u
-
-static const uint8_t SIG_SPAWN_FN[] = {
-    0x48, 0x83, 0xEC, 0x28, 0xFF, 0xCA, 0x74, 0x7E,
-    0xFF, 0xCA, 0x74, 0x3F, 0xFF, 0xCA, 0x75, 0x7F,
-};
-static const uint8_t SIG_ATTACK_CONVERT[] = {
-    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
-    0xEC, 0x20, 0x49, 0x8B, 0xD8, 0x48, 0x8B, 0xF9,
-};
+/* Cheat-side offsets come from the matched Ds3Build table. */
 
 int ds3_read(Ds3Session *s, uintptr_t addr, void *buf, size_t size)
 {
@@ -542,12 +593,14 @@ Ds3Status ds3_attach_cheats(Ds3Session *s)
     if (st != DS3_OK)
         return st;
     uint8_t sig[16];
-    if (!read_mem(s, s->base + RVA_SPAWN_FN, sig, sizeof(SIG_SPAWN_FN)) ||
-        memcmp(sig, SIG_SPAWN_FN, sizeof(SIG_SPAWN_FN)) != 0)
+    if (!read_mem(s, s->base + s->build->rva_spawn_fn, sig,
+                  s->build->sig_spawn_fn_len) ||
+        memcmp(sig, s->build->sig_spawn_fn, s->build->sig_spawn_fn_len) != 0)
         return DS3_ERR_WRONG_BUILD;
-    if (!read_mem(s, s->base + RVA_ATTACK_CONVERT, sig,
-                  sizeof(SIG_ATTACK_CONVERT)) ||
-        memcmp(sig, SIG_ATTACK_CONVERT, sizeof(SIG_ATTACK_CONVERT)) != 0)
+    if (!read_mem(s, s->base + s->build->rva_attack_convert, sig,
+                  s->build->sig_attack_convert_len) ||
+        memcmp(sig, s->build->sig_attack_convert,
+               s->build->sig_attack_convert_len) != 0)
         return DS3_ERR_WRONG_BUILD;
     return DS3_OK;
 }
@@ -556,7 +609,7 @@ Ds3Status ds3_attach_cheats(Ds3Session *s)
 
 static uintptr_t world_chr_man(Ds3Session *s)
 {
-    return ds3_qword(s, s->base + RVA_WCM);
+    return s->build ? ds3_qword(s, s->base + s->build->rva_wcm) : 0;
 }
 
 int ds3_player(Ds3Session *s, uintptr_t *chr, uintptr_t *r, uintptr_t *stats)
@@ -629,7 +682,8 @@ Ds3Status ds3_spawn(Ds3Session *s, uint32_t chr_id, uint32_t think_id,
     ds3_write(s, sp + 0x1B8, &height, sizeof(height));
     ds3_write(s, sp + 0x1B4 + 8, &angle, sizeof(angle));
 
-    Ds3Status st = ds3_remote_call(s, s->base + RVA_SPAWN_FN, sp, 1, 0, 0);
+    Ds3Status st =
+        ds3_remote_call(s, s->base + s->build->rva_spawn_fn, sp, 1, 0, 0);
     if (st != DS3_OK)
         return st;
 
@@ -655,7 +709,7 @@ Ds3Status ds3_despawn(Ds3Session *s)
     uintptr_t sp = wcm ? ds3_qword(s, wcm + 0x3018) : 0;
     if (!plausible_ptr(sp))
         return DS3_ERR_NOT_READY;
-    return ds3_remote_call(s, s->base + RVA_SPAWN_FN, sp, 2, 0, 0);
+    return ds3_remote_call(s, s->base + s->build->rva_spawn_fn, sp, 2, 0, 0);
 }
 
 Ds3Status ds3_force_attack(Ds3Session *s, uintptr_t chr, uint32_t attack_id,
@@ -678,8 +732,8 @@ Ds3Status ds3_force_attack(Ds3Session *s, uintptr_t chr, uint32_t attack_id,
     Ds3Status st = DS3_OK;
     DWORD start = GetTickCount();
     for (;;) {
-        st = ds3_remote_call(s, s->base + RVA_ATTACK_CONVERT, manip, 0,
-                             ctrl, 0);
+        st = ds3_remote_call(s, s->base + s->build->rva_attack_convert, manip,
+                             0, ctrl, 0);
         if (st != DS3_OK)
             break;
         if (hold_ms <= 0 ||

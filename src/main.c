@@ -225,8 +225,7 @@ static void print_ds3_error(Ds3Status st)
     printf("\n");
 
     if (st == DS3_ERR_WRONG_BUILD) {
-        printf("Supported build: Dark Souls III v1.15.0.0 "
-               "(PE timestamp 0x598A43EF, SHA-256 29d17bda...).\n");
+        printf("Supported builds: Dark Souls III v1.15.0.0 and v1.15.2.\n");
     } else if (st == DS3_ERR_NO_PROCESS) {
         printf("Start Dark Souls III (via PortProton) and load a save first.\n");
     } else if (st == DS3_ERR_NOT_READY) {
@@ -399,7 +398,7 @@ int main(int argc, char **argv)
     }
 
     printf("ds3drop 0.1.0 - Dark Souls III item dropper "
-           "(game v1.15.0, OFFLINE)\n");
+           "(game v1.15.0/v1.15.2, OFFLINE)\n");
     printf("Back up your save. Type 'help' for commands.\n");
 
     char line[2048];

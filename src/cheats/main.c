@@ -446,7 +446,7 @@ int main(int argc, char **argv)
     }
 
     printf("ds3cheats 0.1.0 - Dark Souls III offline cheat tool "
-           "(game v1.15.0, OFFLINE)\n");
+           "(game v1.15.0/v1.15.2, OFFLINE)\n");
     printf("Back up your save. Type 'help' for commands.\n");
 
     char line[2048];
